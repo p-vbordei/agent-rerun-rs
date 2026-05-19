@@ -1,44 +1,20 @@
 # agent-rerun (Rust)
 
-> **Portable reproducibility seed bundle for AI-agent steps.** Rust port of [`@p-vbordei/agent-rerun`](https://github.com/p-vbordei/agent-rerun) — passes the same C1–C4 conformance vectors.
-
 [![CI](https://github.com/p-vbordei/agent-rerun-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/p-vbordei/agent-rerun-rs/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/agent-rerun.svg)](https://crates.io/crates/agent-rerun)
-[![spec: v0.1 stable](https://img.shields.io/badge/spec-v0.1%20stable-blue)](./SPEC.md)
-[![license: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-green)](./LICENSE)
+[![Spec](https://img.shields.io/badge/spec-v0.1-blue)](./SPEC.md)
+[![License](https://img.shields.io/badge/license-Apache%202.0-green)](./LICENSE)
 
-A `rerun.json` v0.1 bundle pins the inputs, sampling parameters, and expected output of one LLM step so any compatible runtime can reproduce it within a declared tolerance. The bundle is one JSON file, JCS-canonical bytes in, Ed25519-signed out.
+> **Idiomatic Rust port of [@p-vbordei/agent-rerun](https://github.com/p-vbordei/agent-rerun).** Portable reproducibility seed bundle for AI-agent steps — capture every input that determines an output, share the bundle, verify it elsewhere. Byte-deterministic-compatible with the TS reference; passes the same conformance vectors.
 
-```rust
-use agent_rerun::{capture, verify, CaptureOptions, generate_key_pair};
-use serde_json::json;
+## What's in the box
 
-let kp = generate_key_pair();
-
-let step = json!({
-    "model": { "vendor": "anthropic", "id": "claude-opus-4-7" },
-    "sampling": { "temperature": 0, "top_p": 1, "seed": 42 },
-    "inputs": {
-        "system_prompt": "you are a helpful assistant",
-        "messages": [{ "role": "user", "content": "say hi" }],
-    },
-    "runtime": { "class": "cloud" },
-    "expected": { "transcript": { "messages": [{ "role": "assistant", "content": "hi" }] } },
-    "tolerance": { "level": "byte" },
-});
-
-let bundle = capture(&step, &CaptureOptions { signing_key: Some(kp.private_key) }).unwrap();
-
-let actual = json!({
-    "inputs": {
-        "system_prompt": step["inputs"]["system_prompt"],
-        "messages": step["inputs"]["messages"],
-    },
-    "output": { "transcript": step["expected"]["transcript"] },
-});
-let result = verify(&bundle, &actual);
-assert!(result.verified);
-```
+- `capture(step, opts)` — step record → JCS-canonical `rerun.json` v0.1 bundle, optionally signed.
+- `verify(bundle, actual) -> VerifyResult { verified, errors, warnings }` — enforces byte / semantic tolerances, fingerprint drift warnings, schema strictness.
+- `sign_bundle`, `verify_bundle_signature`, `generate_key_pair` — raw 32-byte Ed25519 over `JCS(bundle without "signature")`.
+- `cosine`, `encode_embedding`, `decode_embedding` — little-endian float32 base64 codec + cosine similarity for semantic tolerance.
+- `sha256_hex`, `sha256_of_jcs`, `jcs_bytes` — RFC 8785 canonicalization (with a defensive `normalize_numbers` walker for >2^53 integers) and the `sha256:<hex>` format used throughout the spec.
+- Library-only in v0.1 — no CLI yet.
 
 ## Install
 
@@ -46,33 +22,78 @@ assert!(result.verified);
 cargo add agent-rerun
 ```
 
-## Conformance
+## Quickstart
 
-This port is verified against the same fixture set as the TypeScript reference. Each `vectors/<name>/` directory carries a `bundle.rr` (JCS-canonical bytes), an `actual.json`, and an `expected.json`. The Rust `verify()` output must match `expected.json` (verified flag plus every substring in `errorContains[]` / `warningContains[]`).
+```rust
+use agent_rerun::{capture, generate_key_pair, jcs_bytes, sha256_hex, verify, CaptureOptions};
+use serde_json::json;
+
+let kp = generate_key_pair();
+let step = json!({
+    "model": { "vendor": "anthropic", "id": "claude-opus-4-7" },
+    "sampling": { "temperature": 0, "top_p": 1, "seed": 42 },
+    "inputs": { "system_prompt": "you are a helpful assistant",
+                "messages": [{ "role": "user", "content": "say hi" }] },
+    "runtime": { "class": "cloud" },
+    "expected": { "transcript": { "messages": [{ "role": "assistant", "content": "hi" }] } },
+    "tolerance": { "level": "byte" },
+});
+
+let bundle = capture(&step, &CaptureOptions { signing_key: Some(kp.private_key) }).unwrap();
+println!("CID: {}", sha256_hex(&jcs_bytes(&bundle).unwrap()));
+
+let actual = json!({ "inputs": step["inputs"],
+                     "output": { "transcript": step["expected"]["transcript"] } });
+assert!(verify(&bundle, &actual).verified);
+```
+
+Run it:
+
+```bash
+cargo run --example quickstart
+# bundle bytes : 673
+# bundle CID   : sha256:07cb5f3bee7c357b9e9a485f53b36768e67c80b273ada6cd81885f186d7da1b0
+# original     : PASS
+# tampered     : FAIL (BadSignature:signature does not match payload)
+```
+
+## How it relates
+
+| Repo | Language | Status |
+|---|---|---|
+| [`agent-rerun`](https://github.com/p-vbordei/agent-rerun) | TypeScript | Reference (source of truth). |
+| [`agent-rerun-py`](https://github.com/p-vbordei/agent-rerun-py) | Python | Sibling port (PyPI). |
+| [`agent-rerun-rs`](https://github.com/p-vbordei/agent-rerun-rs) | Rust | This port (crates.io). |
+
+## Conformance
 
 ```bash
 cargo test
 ```
 
-| Clause | Vector | Behavior |
+Verified against the same fixture set as the TypeScript reference. Each `vectors/<name>/` directory carries a `bundle.rr`, `actual.json`, and `expected.json` — `verify()` output must match (`verified` flag plus every substring in `errorContains[]` / `warningContains[]`).
+
+| Clause | Vector | Behaviour |
 |---|---|---|
 | C1 | `c1-byte-replay-passes` | Signed bundle + matching actual + byte tolerance → pass. |
 | C2 | `c2-semantic-replay-passes` | Signed bundle + cosine ≥ threshold → pass. |
-| C3 | `c3-mutated-bundle-rejected` | Edited bundle after signing → fail with BadSignature. |
-| C4 | `c4-messages-mismatch-rejected` | Actual carries different messages → fail with InputHashMismatch. |
+| C3 | `c3-mutated-bundle-rejected` | Edited bundle after signing → fail with `BadSignature`. |
+| C4 | `c4-messages-mismatch-rejected` | Actual carries different messages → fail with `InputHashMismatch`. |
 
-Plus seven bonus vectors covering schema strictness, embedding dim mismatch, structural-unsupported, and fingerprint drift.
+Plus seven bonus vectors covering schema strictness, embedding-dim mismatch, structural-unsupported, and fingerprint drift.
 
-## RFC 8785 number precision
+## Architecture
 
-RFC 8785 §3.2.2.3 requires every JSON number be canonicalized through ECMA-262 ToString of an f64. `serde_jcs` preserves u64/i64 above 2^53. This port runs a `normalize_numbers` walker (in `src/jcs.rs`) that coerces large integers to f64 before canonicalization, matching the JavaScript reference's behaviour.
+See [docs/architecture.md](docs/architecture.md).
 
-## Where it fits
+## Development
 
-- [`agent-rerun`](https://github.com/p-vbordei/agent-rerun) — TS reference (this port's source of truth).
-- [`agent-rerun-py`](https://github.com/p-vbordei/agent-rerun-py) — Python port (same vectors).
-- [`agent-scroll-rs`](https://github.com/p-vbordei/agent-scroll-rs) — canonical transcript hashed into `expected.transcript_sha256`.
+```bash
+git clone https://github.com/p-vbordei/agent-rerun-rs
+cd agent-rerun-rs
+cargo test
+```
 
 ## License
 
-Apache 2.0 — see [LICENSE](./LICENSE).
+Apache-2.0 — see [LICENSE](./LICENSE).
